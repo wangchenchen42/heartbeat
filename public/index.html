@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D 运动与心率监测 - 极限避障版</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            background-color: #050505;
+            color: white;
+            font-family: 'Inter', sans-serif;
+            overflow: hidden;
+        }
+
+        #heartCanvas {
+            position: absolute;
+            top: 10px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 5;
+            pointer-events: none;
+            width: 400px;
+            height: 300px;
+        }
+
+        .controls {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 10;
+            display: flex;
+            gap: 8px;
+            background: rgba(255, 255, 255, 0.1);
+            padding: 10px;
+            border-radius: 24px;
+            backdrop-filter: blur(15px);
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            flex-wrap: wrap;
+            justify-content: center;
+            max-width: 95vw;
+        }
+
+        button {
+            padding: 6px 14px;
+            border-radius: 12px;
+            border: none;
+            cursor: pointer;
+            transition: all 0.3s;
+            font-weight: bold;
+            font-size: 12px;
+            white-space: nowrap;
+        }
+
+        .btn-active {
+            background: #ff2d55;
+            color: white;
+            box-shadow: 0 0 15px rgba(255, 45, 85, 0.5);
+        }
+
+        .btn-inactive {
+            background: rgba(255, 255, 255, 0.1);
+            color: #ccc;
+        }
+
+        .stats {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(0,0,0,0.6);
+            padding: 15px;
+            border-radius: 12px;
+            border-left: 4px solid #ff2d55;
+            z-index: 20;
+        }
+    </style>
+</head>
+<body>
+
+<div class="stats">
+    <div class="text-xs opacity-50 uppercase tracking-widest">心率监测系统</div>
+    <div class="text-xl font-bold mt-1"><span id="statusText">正在加载</span></div>
+    <div class="text-2xl text-pink-500 font-mono"><span id="bpmText">--</span> <small class="text-sm">BPM</small></div>
+</div>
+
+<div class="controls">
+    <button id="btn-run" class="btn-active" onclick="setMode('run')">跑步</button>
+    <button id="btn-alpineski" class="btn-inactive" onclick="setMode('alpineski')">高山滑雪(避障)</button>
+    <button id="btn-freestyleski" class="btn-inactive" onclick="setMode('freestyleski')">自由式滑雪</button>
+    <button id="btn-tennis" class="btn-inactive" onclick="setMode('tennis')">网球对打</button>
+    <button id="btn-diving" class="btn-inactive" onclick="setMode('diving')">跳水项目</button>
+</div>
+
+<canvas id="heartCanvas"></canvas>
+<div id="threeContainer" class="w-full h-full"></div>
+
+<script>
+    /**
+     * --- 1. 全局配置 ---
+     */
+    const MODES = {
+        run: { label: '正在跑步', bpm: 120, color: '#ff2d55', freq: 2.2 },
+        alpineski: { label: '高山滑雪：极限避障', bpm: 165, color: '#ffffff', freq: 3.5 },
+        freestyleski: { label: '自由式滑雪：极速飞跃', bpm: 180, color: '#ffcc00', freq: 4.0 },
+        tennis: { label: '网球：底线互攻', bpm: 155, color: '#ccff00', freq: 3.0 },
+        diving: { label: '跳水：十米高台', bpm: 170, color: '#00ccff', freq: 3.5 }
+    };
+
+    const SLOPE_ANGLE = 0.22;
+    let currentMode = 'run';
+    let athleteAngle = 0, alpineZ = 45, fskProgress = 0, tennisCycle = 0, diveProgress = 0;
+    let heartFrame = 0;
+
+    /**
+     * --- 2. 2D 粒子系统 ---
+     */
+    const heartCanvas = document.getElementById('heartCanvas');
+    const hctx = heartCanvas.getContext('2d');
+    const H_WIDTH = 400, H_HEIGHT = 300;
+    heartCanvas.width = H_WIDTH; heartCanvas.height = H_HEIGHT;
+
+    function heartFunction(t, enlarge = 5) {
+        let x = 17 * Math.pow(Math.sin(t), 3);
+        let y = -(16 * Math.cos(t) - 5 * Math.cos(2 * t) - 3 * Math.cos(3 * t));
+        return { x: x * enlarge + H_WIDTH/2, y: y * enlarge + H_HEIGHT/2 + 10 };
+    }
+
+    class HeartParticleSystem {
+        constructor() {
+            this.points = [];
+            for (let i = 0; i < 600; i++) this.points.push(Math.random() * 2 * Math.PI);
+        }
+        render(ctx, progress, color, intensity) {
+            ctx.clearRect(0, 0, H_WIDTH, H_HEIGHT);
+            const ratio = (8 + intensity * 5) * (2 * Math.sin(4 * (progress / 10 * Math.PI))) / (2 * Math.PI);
+            ctx.fillStyle = color;
+            this.points.forEach(t => {
+                const basePos = heartFunction(t);
+                const dx = (basePos.x - H_WIDTH/2) * (ratio * 0.05);
+                const dy = (basePos.y - H_HEIGHT/2) * (ratio * 0.05);
+                ctx.fillRect(basePos.x + dx, basePos.y + dy, 2, 2);
+            });
+        }
+    }
+    const heartSystem = new HeartParticleSystem();
+
+    /**
+     * --- 3. 3D 渲染与场景 ---
+     */
+    let scene, camera, renderer, athlete, opponent, track, tennisGroup, tennisBall, divingPool, alpineSlope, fskGround;
+    let clock = new THREE.Clock();
+
+    function createAthleteModel(racketColor) {
+        const group = new THREE.Group();
+        const torso = new THREE.Mesh(new THREE.BoxGeometry(0.6, 1, 0.4), new THREE.MeshPhongMaterial({color: 0xeeeeee}));
+        torso.position.y = 1.6;
+        group.athleteTorso = torso;
+        const head = new THREE.Mesh(new THREE.SphereGeometry(0.32, 16, 16), new THREE.MeshPhongMaterial({color: 0xffdbac}));
+        head.position.y = 2.4;
+        group.athleteHead = head;
+
+        const createLimb = (c) => {
+            const lGroup = new THREE.Group();
+            const geo = new THREE.BoxGeometry(0.22, 0.8, 0.22);
+            geo.translate(0, -0.4, 0); 
+            lGroup.add(new THREE.Mesh(geo, new THREE.MeshPhongMaterial({color: c})));
+            return lGroup;
+        };
+
+        group.leftArm = createLimb(0xeeeeee); group.leftArm.position.set(-0.4, 2.1, 0);
+        group.rightArm = createLimb(0xeeeeee); group.rightArm.position.set(0.4, 2.1, 0);
+        group.leftLeg = createLimb(0x333333); group.leftLeg.position.set(-0.25, 1.1, 0);
+        group.rightLeg = createLimb(0x333333); group.rightLeg.position.set(0.25, 1.1, 0);
+
+        const racketGeo = new THREE.Group();
+        const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.6), new THREE.MeshPhongMaterial({color: 0x333333}));
+        const frame = new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.03, 8, 20), new THREE.MeshPhongMaterial({color: racketColor}));
+        frame.position.y = 0.6; frame.scale.set(0.8, 1.2, 1);
+        racketGeo.add(handle, frame);
+        racketGeo.rotation.x = Math.PI/2; racketGeo.position.y = -0.7;
+        group.racket = racketGeo;
+        group.rightArm.add(racketGeo);
+
+        group.add(torso, head, group.leftArm, group.rightArm, group.leftLeg, group.rightLeg);
+        return group;
+    }
+
+    function init3D() {
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x050505);
+        scene.fog = new THREE.Fog(0x050505, 10, 1500);
+
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 5000);
+        camera.position.set(0, 50, 200);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.getElementById('threeContainer').appendChild(renderer.domElement);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 0.9));
+        const spotLight = new THREE.SpotLight(0xffffff, 2.5);
+        spotLight.position.set(100, 500, 100);
+        scene.add(spotLight);
+
+        // 1. 跑道
+        track = new THREE.Mesh(new THREE.RingGeometry(12, 16, 64), new THREE.MeshPhongMaterial({ color: 0x333333, side: THREE.DoubleSide }));
+        track.rotation.x = -Math.PI / 2;
+        scene.add(track);
+
+        // 2. 网球场
+        tennisGroup = new THREE.Group();
+        tennisGroup.add(new THREE.Mesh(new THREE.BoxGeometry(25, 0.2, 50), new THREE.MeshPhongMaterial({ color: 0x2e7d32 })));
+        const net = new THREE.Mesh(new THREE.BoxGeometry(25, 1.5, 0.1), new THREE.MeshPhongMaterial({ color: 0xffffff, transparent: true, opacity: 0.6 }));
+        net.position.y = 0.75;
+        tennisBall = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 16), new THREE.MeshPhongMaterial({color: 0xccff00}));
+        tennisGroup.add(net, tennisBall);
+        tennisGroup.position.set(-80, 0, 0); 
+        scene.add(tennisGroup);
+
+        // 3. 跳水池
+        divingPool = new THREE.Group();
+        const water = new THREE.Mesh(new THREE.BoxGeometry(20, 8, 20), new THREE.MeshPhongMaterial({color: 0x004488, transparent: true, opacity: 0.7}));
+        water.position.y = -4;
+        const tower = new THREE.Mesh(new THREE.BoxGeometry(3, 15, 3), new THREE.MeshPhongMaterial({color: 0xcccccc}));
+        tower.position.set(0, 7.5, 10);
+        const diveBoard = new THREE.Mesh(new THREE.BoxGeometry(3, 0.4, 6), new THREE.MeshPhongMaterial({color: 0x999999}));
+        diveBoard.position.set(0, 15, 8);
+        divingPool.add(water, tower, diveBoard);
+        divingPool.position.set(-150, 0, -100);
+        scene.add(divingPool);
+
+        // 4. 高山滑雪场 (障碍物大集合)
+        alpineSlope = new THREE.Group();
+        const aSlopeMesh = new THREE.Mesh(new THREE.BoxGeometry(40, 1, 200), new THREE.MeshPhongMaterial({ color: 0xffffff }));
+        aSlopeMesh.rotation.x = -SLOPE_ANGLE; aSlopeMesh.position.y = -10;
+        alpineSlope.add(aSlopeMesh);
+
+        // 障碍物工厂
+        const addObstacle = (type, x, z) => {
+            const y = Math.tan(SLOPE_ANGLE) * z - 9.5;
+            let mesh;
+            if (type === 'tree') {
+                mesh = new THREE.Group();
+                const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.2, 1), new THREE.MeshPhongMaterial({color: 0x5d4037}));
+                const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.5, 4, 8), new THREE.MeshPhongMaterial({color: 0x1b5e20}));
+                leaves.position.y = 2.5;
+                mesh.add(trunk, leaves);
+            } else if (type === 'rock') {
+                mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(1.2), new THREE.MeshPhongMaterial({color: 0x757575}));
+                mesh.position.y = 0.5;
+            } else if (type === 'snowman') {
+                mesh = new THREE.Group();
+                const b1 = new THREE.Mesh(new THREE.SphereGeometry(0.8, 8, 8), new THREE.MeshPhongMaterial({color: 0xffffff}));
+                const b2 = new THREE.Mesh(new THREE.SphereGeometry(0.5, 8, 8), new THREE.MeshPhongMaterial({color: 0xffffff}));
+                b2.position.y = 1.1;
+                const nose = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.4, 8), new THREE.MeshPhongMaterial({color: 0xffa726}));
+                nose.rotation.x = Math.PI/2; nose.position.set(0, 1.1, 0.4);
+                mesh.add(b1, b2, nose);
+            }
+            mesh.position.set(x, y, z);
+            alpineSlope.add(mesh);
+        };
+
+        // 随机分布障碍物
+        for(let i=0; i<25; i++) {
+            const types = ['tree', 'rock', 'snowman'];
+            const type = types[Math.floor(Math.random() * types.length)];
+            const z = 80 - i * 7;
+            const x = (Math.random() - 0.5) * 28;
+            addObstacle(type, x, z);
+        }
+
+        // 添加竞技旗门
+        for(let i=0; i<8; i++) {
+            const gateGroup = new THREE.Group();
+            const poleGeo = new THREE.CylinderGeometry(0.1, 0.1, 4);
+            const p1 = new THREE.Mesh(poleGeo, new THREE.MeshPhongMaterial({color: i%2==0?0xff0000:0x0000ff}));
+            const p2 = p1.clone();
+            p1.position.x = -2.5; p2.position.x = 2.5;
+            gateGroup.add(p1, p2);
+            const z = 70 - i * 18;
+            const y = Math.tan(SLOPE_ANGLE) * z - 8.5;
+            gateGroup.position.set(i%2==0?8:-8, y, z);
+            alpineSlope.add(gateGroup);
+        }
+
+        alpineSlope.position.set(150, 0, 0);
+        scene.add(alpineSlope);
+
+        // 5. 自由式滑雪场
+        fskPlane = new THREE.Mesh(new THREE.BoxGeometry(60, 1, 300), new THREE.MeshPhongMaterial({ color: 0xffffff }));
+        fskPlane.position.set(0, -1, -500); 
+        scene.add(fskPlane);
+
+        // --- 运动员 ---
+        athlete = createAthleteModel(0xff0000);
+        scene.add(athlete);
+        opponent = createAthleteModel(0x0000ff);
+        scene.add(opponent);
+
+        const skiGeo = new THREE.BoxGeometry(0.4, 0.05, 4);
+        athlete.leftSki = new THREE.Mesh(skiGeo, new THREE.MeshPhongMaterial({color: 0xffcc00}));
+        athlete.rightSki = athlete.leftSki.clone();
+        athlete.leftSki.position.set(-0.25, -0.85, 0.2); 
+        athlete.rightSki.position.set(0.25, -0.85, 0.2);
+        athlete.leftLeg.add(athlete.leftSki);
+        athlete.rightLeg.add(athlete.rightSki);
+    }
+
+    function resetAthleteState(model) {
+        model.visible = true;
+        model.position.set(0,0,0);
+        model.rotation.set(0, 0, 0);
+        model.athleteTorso.rotation.set(0,0,0);
+        model.athleteHead.position.set(0, 2.4, 0);
+        model.leftLeg.rotation.set(0,0,0); model.rightLeg.rotation.set(0,0,0);
+        model.leftArm.rotation.set(0,0,0); model.rightArm.rotation.set(0,0,0);
+    }
+
+    function updateAthlete(time) {
+        resetAthleteState(athlete);
+        resetAthleteState(opponent);
+        athlete.leftSki.visible = athlete.rightSki.visible = false;
+        athlete.racket.visible = opponent.racket.visible = false;
+        opponent.visible = false;
+        athlete.isPeak = false;
+
+        if (currentMode === 'run') {
+            athleteAngle += 0.012;
+            athlete.position.set(Math.cos(athleteAngle) * 14, Math.abs(Math.sin(time * 12)) * 0.2, Math.sin(athleteAngle) * 14);
+            athlete.rotation.y = -athleteAngle + Math.PI;
+            const rs = 12;
+            athlete.leftLeg.rotation.x = Math.sin(time * rs) * 0.8;
+            athlete.rightLeg.rotation.x = -Math.sin(time * rs) * 0.8;
+            athlete.leftArm.rotation.x = -Math.sin(time * rs) * 0.6;
+            athlete.rightArm.rotation.x = Math.sin(time * rs) * 0.6;
+            camera.position.lerp(new THREE.Vector3(athlete.position.x * 2.5, 25, athlete.position.z * 2.5), 0.05);
+            camera.lookAt(athlete.position);
+
+        } else if (currentMode === 'diving') {
+            diveProgress += 0.004; if (diveProgress > 3.0) diveProgress = 0;
+            const startX = -150, startY = 15.5, startZ = -92; 
+            let y = startY, z = startZ;
+            if (diveProgress < 1.8) {
+                const t = diveProgress / 1.8;
+                z = startZ - t * 8; y = startY + 1 - (t * t * 20);
+                athlete.rotation.x = t * Math.PI * 6; athlete.isPeak = true;
+            } else if (diveProgress < 2.4) {
+                const t = (diveProgress - 1.8) / 0.6;
+                z = startZ - 8; y = -5 + (1 - t) * 5;
+                athlete.rotation.x = Math.PI;
+            } else { athlete.visible = false; y = -6; z = startZ - 8; }
+            athlete.position.set(startX, y, z);
+            camera.position.lerp(new THREE.Vector3(-180, 30, -50), 0.05); camera.lookAt(startX, 5, -110);
+
+        } else if (currentMode === 'freestyleski') {
+            athlete.leftSki.visible = athlete.rightSki.visible = true;
+            fskProgress += 0.0035; if (fskProgress > 3.0) fskProgress = 0;
+            const baseZ = -500; let y = 0, z = 0;
+            if (fskProgress < 2.0) {
+                const t = fskProgress / 2.0;
+                z = baseZ - t * 100; y = 15 + Math.sin(t * Math.PI) * 8 - (t * 15.5);
+                athlete.rotation.y = t * Math.PI * 4; athlete.rotation.x = t * Math.PI * 2;
+                athlete.isPeak = true;
+            } else {
+                const t = (fskProgress - 2.0) / 1.0;
+                z = baseZ - 100 - t * 50; y = 0.3;
+                athlete.athleteTorso.rotation.x = Math.max(0, (1 - t) * 1.2);
+            }
+            athlete.position.set(0, y, z);
+            camera.position.lerp(new THREE.Vector3(60, 30, z + 60), 0.05); camera.lookAt(0, 0, z - 30);
+
+        } else if (currentMode === 'tennis') {
+            athlete.racket.visible = opponent.racket.visible = true; opponent.visible = true;
+            tennisCycle += 0.025; const t = tennisCycle % (Math.PI * 2);
+            const bZ = Math.sin(t) * 20, bY = Math.abs(Math.cos(t * 2)) * 6 + 0.3, bX = Math.sin(t * 0.7) * 8;
+            tennisBall.position.set(bX, bY, bZ);
+            athlete.position.set(-80 + bX * 0.85, 0.5, 22);
+            opponent.position.set(-80 + bX * 0.85, 0.5, -22); opponent.rotation.y = Math.PI;
+            [athlete, opponent].forEach((p, idx) => {
+                const act = (idx === 0 && bZ > 18) || (idx === 1 && bZ < -18);
+                if (act) {
+                    p.isPeak = true; const swing = Math.sin((Math.abs(bZ) - 18) * 4);
+                    const side = idx === 0 ? (bX > 0 ? 1 : -1) : (bX < 0 ? 1 : -1);
+                    if (side > 0) p.rightArm.rotation.y = -1.5 + swing * 3;
+                    else { p.rightArm.rotation.y = 1.0; p.leftArm.rotation.y = 1.5 - swing * 2.5; }
+                } else {
+                    p.leftLeg.rotation.x = Math.sin(time * 12); p.rightLeg.rotation.x = -Math.sin(time * 12);
+                }
+            });
+            camera.position.lerp(new THREE.Vector3(-130, 40, 0), 0.05); camera.lookAt(-80, 2, 0);
+
+        } else if (currentMode === 'alpineski') {
+            athlete.leftSki.visible = athlete.rightSki.visible = true;
+            alpineZ -= 0.22; if(alpineZ < -80) alpineZ = 80;
+            const s = Math.sin(time * 2.8);
+            const y = Math.tan(SLOPE_ANGLE) * alpineZ - 1.4;
+            athlete.position.set(150 + s * 14, y, alpineZ);
+            athlete.rotation.set(-SLOPE_ANGLE, -s * 0.4, s * 0.6);
+            athlete.athleteTorso.rotation.x = 0.5;
+            camera.position.lerp(new THREE.Vector3(150 + 35, 30, alpineZ + 50), 0.06); camera.lookAt(150, y, alpineZ - 25);
+            if(Math.abs(s) > 0.8) athlete.isPeak = true;
+        }
+    }
+
+    function setMode(mode) {
+        currentMode = mode;
+        fskProgress = tennisCycle = diveProgress = 0;
+        document.querySelectorAll('.controls button').forEach(btn => {
+            btn.className = btn.id === `btn-${mode}` ? 'btn-active' : 'btn-inactive';
+        });
+        
+        const statusText = document.getElementById('statusText');
+        const bpmText = document.getElementById('bpmText');
+        if (statusText && bpmText && MODES[mode]) {
+            statusText.innerText = MODES[mode].label;
+            bpmText.innerText = MODES[mode].bpm;
+        }
+    }
+
+    function onWindowResize() {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        const delta = clock.getElapsedTime();
+        updateAthlete(delta);
+        renderer.render(scene, camera);
+
+        if (MODES[currentMode]) {
+            const config = MODES[currentMode];
+            heartFrame += 0.05 * config.freq;
+            let intensity = (athlete.isPeak) ? 3.8 : 1; 
+            heartSystem.render(hctx, heartFrame, config.color, intensity);
+        }
+    }
+
+    window.addEventListener('resize', onWindowResize);
+    init3D();
+    setMode('run');
+    animate();
+</script>
+
+</body>
+</html>
